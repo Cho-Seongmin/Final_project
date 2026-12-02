@@ -5,25 +5,22 @@ import pandas as pd
 from ultralytics import YOLO
 
 # =====================================================================
-# 1. 비교할 팀원들의 모델 목록 설정
-# 프로젝트 폴더(OSS_Final_Team_Project)에 각자의 모델 파일을 넣고 이름과 경로를 적어주세요.
+# 1. 비교할 모델 목록 및 테스트할 신뢰도 임계값(conf) 설정
 # =====================================================================
 CANDIDATE_MODELS = {
-    "태유_YOLOv26s": "taeyu_best_26s.pt",
-    "태유_YOLOv8s": "taeyu_best_8s.pt",
-    "성민_YOLOv8n": "seongmin_best.pt",
-    "YOLOv8s": "yolov8s.pt",
+    "YOLOv26s (기존)": "best_26s.pt",
+    "YOLOv26s_today (best)": "best.pt",
+    "YOLOv26s_today (last)": "last.pt",
 }
 
+# 모델별로 최적 conf 지점이 다를 수 있으므로 주요 구간을 함께 비교
+CONF_THRESHOLDS = [0.49, 0.55, 0.62]
+
 ORIGINAL_YAML_PATH = "datasets/drinks_dataset/data.yaml"
-CONF_THRESHOLD = 0.62  # 웹 앱(code_artifact.py)과 동일한 신뢰도 임계값 적용
 
 
 def prepare_local_yaml(original_yaml: str, temp_yaml: str) -> str:
-    """
-    코랩(Colab)이나 다른 PC에서 작성된 data.yaml의 경로 오류를 방지하기 위해
-    현재 맥북의 절대 경로로 맞춘 임시 평가용 yaml 파일을 생성합니다.
-    """
+    """현재 맥북의 절대 경로로 맞춘 임시 평가용 yaml 파일을 생성합니다."""
     if not os.path.exists(original_yaml):
         raise FileNotFoundError(f"데이터셋 설정 파일을 찾을 수 없습니다: {original_yaml}")
 
@@ -43,8 +40,9 @@ def prepare_local_yaml(original_yaml: str, temp_yaml: str) -> str:
 
 
 def evaluate_models():
-    """등록된 모든 후보 모델을 동일한 test 데이터셋으로 평가하고 순위표를 출력합니다."""
+    """등록된 후보 모델들을 여러 conf 기준 및 클래스별로 평가해 비교표를 출력합니다."""
     eval_results = []
+    class_results = []
     project_dir = os.path.dirname(os.path.abspath(__file__))
     temp_yaml_path = None
 
@@ -62,69 +60,76 @@ def evaluate_models():
         original_yaml_path = os.path.join(project_dir, ORIGINAL_YAML_PATH)
         yaml_to_use = prepare_local_yaml(original_yaml_path, temp_yaml_path)
 
-        for model_name, weight_path in CANDIDATE_MODELS.items():
-            weight_path = os.path.join(project_dir, weight_path)
-            # 폴더에 해당 모델 파일이 없으면 안내 후 다음 모델로 넘어감
+        for model_name, rel_weight_path in CANDIDATE_MODELS.items():
+            weight_path = os.path.join(project_dir, rel_weight_path)
             if not os.path.exists(weight_path):
-                print(f"⚠️ 건너뜀: '{weight_path}' 파일이 폴더에 없습니다.")
+                print(f"⚠️ 건너뜀: '{rel_weight_path}' 파일이 폴더에 없습니다.")
                 continue
 
-            print(f"🔍 [{model_name}] 테스트 데이터셋 평가 진행 중...")
-            try:
-                model = YOLO(weight_path)
+            model = YOLO(weight_path)
+            names = model.names
 
-                # 학습에 전혀 쓰이지 않은 'test' 분할 데이터로 공정하게 채점
-                # macOS 환경에서 NMS 시간 초과 병목을 피하기 위해 device="cpu" 사용
-                metrics = model.val(
-                    data=yaml_to_use,
-                    split="test",
-                    conf=CONF_THRESHOLD,
-                    device="cpu",
-                    verbose=False,
-                )
+            for conf_th in CONF_THRESHOLDS:
+                print(f"🔍 [{model_name}] (conf={conf_th}) 테스트 데이터셋 평가 중...")
+                try:
+                    metrics = model.val(
+                        data=yaml_to_use,
+                        split="test",
+                        conf=conf_th,
+                        device="cpu",
+                        verbose=False,
+                    )
 
-                # 핵심 성능 지표 추출
-                precision = float(metrics.box.mp)
-                recall = float(metrics.box.mr)
-                f1_score = (2 * precision * recall) / (precision + recall + 1e-9)
-                map50 = float(metrics.box.map50)
-                map50_95 = float(metrics.box.map)
-                inference_ms = float(metrics.speed["inference"])
+                    precision = float(metrics.box.mp)
+                    recall = float(metrics.box.mr)
+                    f1_score = (2 * precision * recall) / (precision + recall + 1e-9)
+                    map50 = float(metrics.box.map50)
+                    map50_95 = float(metrics.box.map)
+                    inference_ms = float(metrics.speed["inference"])
 
-                eval_results.append({
-                    "모델명": model_name,
-                    "파일명": weight_path,
-                    "mAP50-95(종합)": round(map50_95, 4),
-                    "mAP50": round(map50, 4),
-                    "F1-Score": round(f1_score, 4),
-                    "Precision(오탐방지)": round(precision, 4),
-                    "Recall(미탐방지)": round(recall, 4),
-                    "속도(ms)": round(inference_ms, 1),
-                })
+                    eval_results.append({
+                        "모델명": model_name,
+                        "파일": rel_weight_path,
+                        "conf": conf_th,
+                        "mAP50-95(종합)": round(map50_95, 4),
+                        "mAP50": round(map50, 4),
+                        "F1-Score": round(f1_score, 4),
+                        "Precision": round(precision, 4),
+                        "Recall": round(recall, 4),
+                        "속도(ms)": round(inference_ms, 1),
+                    })
 
-            except Exception as model_err:
-                print(f"❌ [{model_name}] 평가 중 오류 발생: {model_err}")
+                    # 기본 기준(conf=0.62)일 때 클래스별 세부 점수도 기록
+                    if conf_th == 0.62:
+                        row_cls = {"모델명": model_name, "파일": rel_weight_path}
+                        for idx, ap50 in enumerate(metrics.box.ap50):
+                            cls_label = names.get(idx, f"class_{idx}")
+                            row_cls[f"{cls_label}_AP50"] = round(float(ap50), 4)
+                        class_results.append(row_cls)
 
-        # 결과가 1개 이상 있으면 mAP50-95 기준으로 내림차순 정렬 후 출력
+                except Exception as model_err:
+                    print(f"❌ [{model_name}] (conf={conf_th}) 평가 오류: {model_err}")
+
         if eval_results:
             df = pd.DataFrame(eval_results)
-            df = df.sort_values(by="mAP50-95(종합)", ascending=False).reset_index(drop=True)
-            df.index = df.index + 1  # 순위를 1등부터 표시
+            df = df.sort_values(
+                by=["F1-Score", "mAP50-95(종합)"], ascending=False
+            ).reset_index(drop=True)
+            df.index = df.index + 1
 
-            print("\n" + "=" * 85)
-            print("🏆 팀원별 모델 성능 비교 순위표 (기준: test 데이터셋)")
-            print("=" * 85)
+            print("\n" + "=" * 95)
+            print("🏆 모델 및 신뢰도(conf)별 종합 성능 비교 순위표 (기준: test 데이터셋)")
+            print("=" * 95)
             print(df.to_string())
-            print("=" * 85)
+            print("=" * 95)
 
-            # 주피터 노트북(.ipynb) 환경인 경우 깔끔한 HTML 표로도 함께 렌더링
-            try:
-                from importlib import import_module
-
-                display = import_module("IPython.display").display
-                display(df)
-            except ImportError:
-                pass
+            if class_results:
+                df_cls = pd.DataFrame(class_results)
+                df_cls.index = df_cls.index + 1
+                print("\n📊 클래스별 세부 정확도 비교 (conf=0.62 기준)")
+                print("-" * 75)
+                print(df_cls.to_string())
+                print("-" * 75)
         else:
             print("\n평가할 수 있는 모델 파일이 없습니다. CANDIDATE_MODELS의 파일 경로를 확인해 주세요.")
 
@@ -132,10 +137,8 @@ def evaluate_models():
         print(f"🚨 전체 평가 실행 오류: {e}")
 
     finally:
-        # 평가 종료 후 생성된 임시 yaml 파일 자동 정리
         if temp_yaml_path and os.path.exists(temp_yaml_path):
             os.remove(temp_yaml_path)
-
 
 
 if __name__ == "__main__":
