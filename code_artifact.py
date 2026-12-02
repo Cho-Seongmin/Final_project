@@ -13,11 +13,10 @@ STANDARD_SOJU_ML = 360
 STANDARD_SOJU_ABV = 16.0
 STANDARD_SOJU_ALCOHOL_G = STANDARD_SOJU_ML * (STANDARD_SOJU_ABV / 100.0) * 0.8  # 46.08g
 
-BEER_BOTTLE_ML = 500
-BEER_BOTTLE_ABV = 4.5
-BEER_BOTTLE_ALCOHOL_G = BEER_BOTTLE_ML * (BEER_BOTTLE_ABV / 100.0) * 0.8  # 18.00g
+DEFAULT_BEER_BOTTLE_ML = 500
+BEER_ABV = 4.5
 
-MAX_PEOPLE = 8 # UI에서 개별 주량을 입력받을 최대 인원수
+MAX_PEOPLE = 8  # UI에서 개별 주량을 입력받을 최대 인원수
 
 
 def find_best_model() -> str:
@@ -67,6 +66,7 @@ def build_result_html(
     counts: Counter,
     total_soju_target: float,
     can_size_option: str,
+    bottle_size_option: str,
     error_msg: str = None,
 ) -> str:
     """분석 결과를 시각적인 대시보드 형태의 HTML 카드로 생성합니다."""
@@ -78,29 +78,30 @@ def build_result_html(
         </div>
         """
 
-    # 캔맥주 선택 용량에 따른 알코올 양 계산
     can_ml = 355 if "355ml" in can_size_option else 500
-    beer_can_alcohol_g = can_ml * (4.5 / 100.0) * 0.8
+    bottle_ml = 1000 if "1000ml" in bottle_size_option else DEFAULT_BEER_BOTTLE_ML
+
+    beer_can_alcohol_g = can_ml * (BEER_ABV / 100.0) * 0.8
+    beer_bottle_alcohol_g = bottle_ml * (BEER_ABV / 100.0) * 0.8
 
     drink_specs = {
         "soju-bottle": {
-            "label": "🍶 소주병 (360ml · 16%)",
+            "label": f"🍶 소주병 ({STANDARD_SOJU_ML}ml · {STANDARD_SOJU_ABV:g}%)",
             "unit": "병",
             "alcohol_g": STANDARD_SOJU_ALCOHOL_G,
         },
         "beer-bottle": {
-            "label": "🍺 병맥주 (500ml · 4.5%)",
+            "label": f"🍺 병맥주 ({bottle_ml}ml · {BEER_ABV:g}%)",
             "unit": "병",
-            "alcohol_g": BEER_BOTTLE_ALCOHOL_G,
+            "alcohol_g": beer_bottle_alcohol_g,
         },
         "beer-can": {
-            "label": f"🥫 캔맥주 ({can_ml}ml · 4.5%)",
+            "label": f"🥫 캔맥주 ({can_ml}ml · {BEER_ABV:g}%)",
             "unit": "캔",
             "alcohol_g": beer_can_alcohol_g,
         },
     }
 
-    # 현재 인식된 술들의 순수 알코올 합계 계산
     current_alcohol_g = 0.0
     rows_html = ""
     for cls_key, spec in drink_specs.items():
@@ -121,15 +122,17 @@ def build_result_html(
         </div>
         """
 
-    # 목표 알코올 및 차이 계산
     target_alcohol_g = total_soju_target * STANDARD_SOJU_ALCOHOL_G
     diff_g = target_alcohol_g - current_alcohol_g
-    progress_pct = min(100.0, (current_alcohol_g / target_alcohol_g * 100.0)) if target_alcohol_g > 0 else 100.0
+    progress_pct = (
+        min(100.0, (current_alcohol_g / target_alcohol_g * 100.0))
+        if target_alcohol_g > 0
+        else 100.0
+    )
 
-    # 상태별 추천 배너 생성 (소주 반 잔 = 약 5.8g을 적정 오차 범위로 설정)
     if diff_g > 6.0:
         need_soju = diff_g / STANDARD_SOJU_ALCOHOL_G
-        need_beer_bottle = diff_g / BEER_BOTTLE_ALCOHOL_G
+        need_beer_bottle = diff_g / beer_bottle_alcohol_g
         need_beer_can = diff_g / beer_can_alcohol_g
         status_bg = "#FFFBEB"
         status_border = "#F59E0B"
@@ -139,7 +142,7 @@ def build_result_html(
         status_desc = f"""
         <ul style="margin: 8px 0 0 0; padding-left: 20px; color: #78350F; font-size: 14px; line-height: 1.6;">
             <li><strong>소주</strong>만 추가할 경우: 약 <strong>{need_soju:.1f}병</strong> 더 구매하세요.</li>
-            <li><strong>병맥주(500ml)</strong>만 추가할 경우: 약 <strong>{need_beer_bottle:.1f}병</strong> 더 구매하세요.</li>
+            <li><strong>병맥주({bottle_ml}ml)</strong>만 추가할 경우: 약 <strong>{need_beer_bottle:.1f}병</strong> 더 구매하세요.</li>
             <li><strong>캔맥주({can_ml}ml)</strong>만 추가할 경우: 약 <strong>{need_beer_can:.1f}캔</strong> 더 구매하세요.</li>
         </ul>
         """
@@ -194,43 +197,50 @@ def analyze_drinks(
     image,
     conf_threshold: float,
     can_size_option: str,
+    bottle_size_option: str,
     num_people: int,
     *member_capacities,
 ):
     """입력된 이미지에서 YOLO 추론을 실행하고 참석자 주량과 비교합니다."""
     if model_load_error or loaded_model is None:
-        return None, build_result_html(Counter(), 0.0, can_size_option, error_msg=model_load_error)
+        return None, build_result_html(
+            Counter(),
+            0.0,
+            can_size_option,
+            bottle_size_option,
+            error_msg=model_load_error,
+        )
 
     if image is None:
         return None, build_result_html(
             Counter(),
             0.0,
             can_size_option,
+            bottle_size_option,
             error_msg="먼저 술병 사진을 업로드하거나 웹캠으로 촬영해 주세요.",
         )
 
     try:
-        # Gradio는 RGB 배열을 넘겨주므로 OpenCV/YOLO 시각화를 위해 BGR로 변환
         image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-
-        # YOLO 모델 추론 실행
         results = loaded_model.predict(source=image_bgr, conf=conf_threshold, verbose=False)
         result = results[0]
 
-        # 바운딩 박스가 그려진 결과 이미지를 다시 RGB로 변환
         annotated_bgr = result.plot()
         annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
 
-        # 검출된 클래스 개수 집계
         names = loaded_model.names
-        detected_classes = [names[int(box.cls)] for box in result.boxes]
+        detected_classes = [names[int(box.cls.item())] for box in result.boxes]
         counts = Counter(detected_classes)
 
-        # 선택된 인원수만큼의 개인별 주량 합산 (소주 병 기준)
         active_capacities = member_capacities[: int(num_people)]
         total_soju_target = sum(float(c) for c in active_capacities)
 
-        report_html = build_result_html(counts, total_soju_target, can_size_option)
+        report_html = build_result_html(
+            counts,
+            total_soju_target,
+            can_size_option,
+            bottle_size_option,
+        )
         return annotated_rgb, report_html
 
     except Exception as e:
@@ -238,6 +248,7 @@ def analyze_drinks(
             Counter(),
             0.0,
             can_size_option,
+            bottle_size_option,
             error_msg=f"이미지 분석 중 오류가 발생했습니다: {str(e)}",
         )
 
@@ -249,13 +260,12 @@ with gr.Blocks(title="🍻 AI 주류 탐지 & 주량 계산기") as demo:
     gr.Markdown(
         """
         # 🍻 AI 술병 인식 & 주량 맞춤형 계산기
-        사진을 올리거나 웹캠으로 테이블 위 술병을 비추면, **YOLOv8 모델(`best.pt`)**이 술의 종류와 개수를 파악해
+        사진을 올리거나 웹캠으로 테이블 위 술병을 비추면, **YOLOv26s 모델(`best.pt`)**이 술의 종류와 개수를 파악해
         참석자들의 주량 대비 **부족한 술 또는 초과된 양**을 즉시 계산해 줍니다.
         """
     )
 
     with gr.Row():
-        # [좌측 컬럼] 인원수 & 주량 설정 + 카메라 입력
         with gr.Column(scale=1):
             gr.Markdown("### 1️⃣ 참석 인원 및 개인별 주량 설정")
             num_people_slider = gr.Slider(
@@ -290,19 +300,23 @@ with gr.Blocks(title="🍻 AI 주류 탐지 & 주량 계산기") as demo:
                 conf_slider = gr.Slider(
                     minimum=0.10,
                     maximum=0.95,
-                    value=0.65,
-                    step=0.05,
-                    label="🎯 탐지 신뢰도 기준 (Confidence) — F1 최적값 0.65~0.70 권장",
+                    value=0.50,
+                    step=0.01,
+                    label="🎯 탐지 신뢰도 기준 (Confidence) — 기본값 0.50",
                 )
                 can_size_radio = gr.Radio(
                     choices=["500ml (큰캔)", "355ml (일반캔)"],
                     value="500ml (큰캔)",
                     label="🥫 캔맥주 표준 용량 설정",
                 )
+                bottle_size_radio = gr.Radio(
+                    choices=["500ml (일반병)", "1000ml (큰병)"],
+                    value="500ml (일반병)",
+                    label="🍺 병맥주 표준 용량 설정",
+                )
 
             analyze_btn = gr.Button("🔍 술병 인식 및 주량 계산하기", variant="primary", size="lg")
 
-        # [우측 컬럼] YOLO 바운딩 박스 결과 + 알코올 분석 리포트
         with gr.Column(scale=1):
             gr.Markdown("### 3️⃣ AI 인식 결과 및 구매 추천")
             output_image = gr.Image(type="numpy", label="🖼️ YOLO 객체 탐지 화면")
@@ -314,21 +328,25 @@ with gr.Blocks(title="🍻 AI 주류 탐지 & 주량 계산기") as demo:
                 """
             )
 
-    # 인원수 변경 시 개별 주량 슬라이더 개수 동적 업데이트
     num_people_slider.change(
         fn=update_member_sliders,
         inputs=[num_people_slider],
         outputs=member_sliders,
     )
 
-    # 분석 버튼 클릭 이벤트 연결
     analyze_btn.click(
         fn=analyze_drinks,
-        inputs=[input_image, conf_slider, can_size_radio, num_people_slider, *member_sliders],
+        inputs=[
+            input_image,
+            conf_slider,
+            can_size_radio,
+            bottle_size_radio,
+            num_people_slider,
+            *member_sliders,
+        ],
         outputs=[output_image, output_report],
     )
 
 
 if __name__ == "__main__":
-    # 브라우저에서 자동으로 열리며, 로컬 네트워크에서도 접근 가능
     demo.launch(inbrowser=True)
